@@ -10,6 +10,13 @@ import { saveConfig, loadConfig, toEngineConfig, gbrainPath, configPath, isThinC
 import { createEngine } from '../core/engine-factory.ts';
 import { discoverOAuth, mintClientCredentialsToken, smokeTestMcp } from '../core/remote-mcp-probe.ts';
 
+type InitAIOptions = {
+  embedding_model?: string;
+  embedding_dimensions?: number;
+  expansion_model?: string;
+  chat_model?: string;
+};
+
 export async function runInit(args: string[]) {
   const isSupabase = args.includes('--supabase');
   const isPGLite = args.includes('--pglite');
@@ -56,25 +63,28 @@ export async function runInit(args: string[]) {
   const expModelIdx = args.indexOf('--expansion-model');
   // v0.27: --chat-model PROVIDER:MODEL — default subagent driver.
   const chatModelIdx = args.indexOf('--chat-model');
-  const aiOpts = await resolveAIOptions(
+  const cliAiOpts = await resolveAIOptions(
     embModelIdx !== -1 ? args[embModelIdx + 1] : null,
     modelShortIdx !== -1 ? args[modelShortIdx + 1] : null,
     embDimsIdx !== -1 ? parseInt(args[embDimsIdx + 1], 10) : null,
     expModelIdx !== -1 ? args[expModelIdx + 1] : null,
     chatModelIdx !== -1 ? args[chatModelIdx + 1] : null,
   );
+  const aiOpts = mergeInitAIOptions(existing, cliAiOpts);
 
   // Schema-only path: apply initSchema against the already-configured engine
   // without ever calling saveConfig. Used by apply-migrations, the stopgap
   // script, and the postinstall hook. Bare `gbrain init` defaults to PGLite
-  // and overwrites any existing Postgres config — we must never take that
-  // branch from a migration orchestrator.
+  // when no existing config is present, so migration orchestrators must never
+  // fall through to the interactive init branches.
   if (isMigrateOnly) {
     return initMigrateOnly({ jsonOutput });
   }
 
+  const hasExistingPostgresTarget = existing?.engine === 'postgres' && !!existing.database_url;
+
   // Explicit PGLite mode
-  if (isPGLite || (!isSupabase && !manualUrl && !isNonInteractive)) {
+  if (isPGLite || (!isSupabase && !manualUrl && !isNonInteractive && !hasExistingPostgresTarget)) {
     // Smart detection: scan for .md files unless --pglite flag forces it
     if (!isPGLite && !isSupabase) {
       const fileCount = countMarkdownFiles(process.cwd());
@@ -89,7 +99,7 @@ export async function runInit(args: string[]) {
       }
     }
 
-    return initPGLite({ jsonOutput, apiKey, customPath, aiOpts });
+    return initPGLite({ jsonOutput, apiKey, customPath, aiOpts, existingConfig: existing });
   }
 
   // Supabase/Postgres mode
@@ -100,15 +110,19 @@ export async function runInit(args: string[]) {
     const envUrl = process.env.GBRAIN_DATABASE_URL || process.env.DATABASE_URL;
     if (envUrl) {
       databaseUrl = envUrl;
+    } else if (hasExistingPostgresTarget && existing?.database_url) {
+      databaseUrl = existing.database_url;
     } else {
       console.error('--non-interactive requires --url <connection_string> or GBRAIN_DATABASE_URL env var');
       process.exit(1);
     }
+  } else if (hasExistingPostgresTarget && existing?.database_url) {
+    databaseUrl = existing.database_url;
   } else {
     databaseUrl = await supabaseWizard();
   }
 
-  return initPostgres({ databaseUrl, jsonOutput, apiKey, aiOpts });
+  return initPostgres({ databaseUrl, jsonOutput, apiKey, aiOpts, existingConfig: existing });
 }
 
 /**
@@ -122,8 +136,8 @@ async function resolveAIOptions(
   dimsArg: number | null,
   expansion: string | null,
   chat: string | null,
-): Promise<{ embedding_model?: string; embedding_dimensions?: number; expansion_model?: string; chat_model?: string }> {
-  const out: { embedding_model?: string; embedding_dimensions?: number; expansion_model?: string; chat_model?: string } = {};
+): Promise<InitAIOptions> {
+  const out: InitAIOptions = {};
 
   if (verbose) {
     out.embedding_model = verbose;
@@ -159,6 +173,34 @@ async function resolveAIOptions(
   if (chat) out.chat_model = chat;
 
   return out;
+}
+
+function mergeInitAIOptions(existing: GBrainConfig | null, overrides: InitAIOptions): InitAIOptions {
+  return {
+    embedding_model: overrides.embedding_model ?? existing?.embedding_model,
+    embedding_dimensions: overrides.embedding_dimensions ?? existing?.embedding_dimensions,
+    expansion_model: overrides.expansion_model ?? existing?.expansion_model,
+    chat_model: overrides.chat_model ?? existing?.chat_model,
+  };
+}
+
+function hasGatewayOverrides(opts?: InitAIOptions): boolean {
+  return !!(
+    opts?.embedding_model ||
+    opts?.embedding_dimensions ||
+    opts?.expansion_model ||
+    opts?.chat_model
+  );
+}
+
+function buildLocalInitConfig(existing: GBrainConfig | null, overrides: GBrainConfig): GBrainConfig {
+  return {
+    ...(existing ?? {}),
+    ...overrides,
+    database_url: overrides.engine === 'postgres' ? overrides.database_url : undefined,
+    database_path: overrides.engine === 'pglite' ? overrides.database_path : undefined,
+    remote_mcp: undefined,
+  };
 }
 
 /**
@@ -351,13 +393,14 @@ async function initPGLite(opts: {
   jsonOutput: boolean;
   apiKey: string | null;
   customPath: string | null;
-  aiOpts?: { embedding_model?: string; embedding_dimensions?: number; expansion_model?: string; chat_model?: string };
+  aiOpts?: InitAIOptions;
+  existingConfig: GBrainConfig | null;
 }) {
-  const dbPath = opts.customPath || gbrainPath('brain.pglite');
+  const dbPath = opts.customPath || opts.existingConfig?.database_path || gbrainPath('brain.pglite');
   console.log(`Setting up local brain with PGLite (no server needed)...`);
 
   // Configure AI gateway BEFORE initSchema so the vector column uses the right dim.
-  if (opts.aiOpts?.embedding_model || opts.aiOpts?.chat_model) {
+  if (hasGatewayOverrides(opts.aiOpts)) {
     const { configureGateway } = await import('../core/ai/gateway.ts');
     configureGateway({
       embedding_model: opts.aiOpts?.embedding_model,
@@ -402,7 +445,7 @@ async function initPGLite(opts: {
 
     await engine.initSchema();
 
-    const config: GBrainConfig = {
+    const config = buildLocalInitConfig(opts.existingConfig, {
       engine: 'pglite',
       database_path: dbPath,
       ...(opts.apiKey ? { openai_api_key: opts.apiKey } : {}),
@@ -410,7 +453,7 @@ async function initPGLite(opts: {
       ...(opts.aiOpts?.embedding_dimensions ? { embedding_dimensions: opts.aiOpts.embedding_dimensions } : {}),
       ...(opts.aiOpts?.expansion_model ? { expansion_model: opts.aiOpts.expansion_model } : {}),
       ...(opts.aiOpts?.chat_model ? { chat_model: opts.aiOpts.chat_model } : {}),
-    };
+    });
     saveConfig(config);
 
     const stats = await engine.getStats();
@@ -445,12 +488,13 @@ async function initPostgres(opts: {
   databaseUrl: string;
   jsonOutput: boolean;
   apiKey: string | null;
-  aiOpts?: { embedding_model?: string; embedding_dimensions?: number; expansion_model?: string; chat_model?: string };
+  aiOpts?: InitAIOptions;
+  existingConfig: GBrainConfig | null;
 }) {
   const { databaseUrl } = opts;
 
   // Configure AI gateway BEFORE initSchema so the vector column uses the right dim.
-  if (opts.aiOpts?.embedding_model || opts.aiOpts?.chat_model) {
+  if (hasGatewayOverrides(opts.aiOpts)) {
     const { configureGateway } = await import('../core/ai/gateway.ts');
     configureGateway({
       embedding_model: opts.aiOpts?.embedding_model,
@@ -536,7 +580,7 @@ async function initPostgres(opts: {
     console.log('Running schema migration...');
     await engine.initSchema();
 
-    const config: GBrainConfig = {
+    const config = buildLocalInitConfig(opts.existingConfig, {
       engine: 'postgres',
       database_url: databaseUrl,
       ...(opts.apiKey ? { openai_api_key: opts.apiKey } : {}),
@@ -544,7 +588,7 @@ async function initPostgres(opts: {
       ...(opts.aiOpts?.embedding_dimensions ? { embedding_dimensions: opts.aiOpts.embedding_dimensions } : {}),
       ...(opts.aiOpts?.expansion_model ? { expansion_model: opts.aiOpts.expansion_model } : {}),
       ...(opts.aiOpts?.chat_model ? { chat_model: opts.aiOpts.chat_model } : {}),
-    };
+    });
     saveConfig(config);
     console.log('Config saved to ~/.gbrain/config.json');
 
