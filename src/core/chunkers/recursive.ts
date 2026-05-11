@@ -16,10 +16,14 @@
 const DELIMITERS: string[][] = [
   ['\n\n'],                          // L0: paragraphs
   ['\n'],                            // L1: lines
-  ['. ', '! ', '? ', '.\n', '!\n', '?\n'], // L2: sentences
-  ['; ', ': ', ', '],                // L3: clauses
+  ['. ', '! ', '? ', '.\n', '!\n', '?\n', '。', '！', '？', '．'], // L2: sentences
+  ['; ', ': ', ', ', '；', '：', '、', '，'], // L3: clauses
   [],                                // L4: words (whitespace split)
 ];
+
+const CJK_CHARS_PER_UNIT = 2;
+const NON_CJK_CHARS_PER_UNIT = 6;
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
 export interface ChunkOptions {
   chunkSize?: number;    // target words per chunk (default 300)
@@ -49,8 +53,8 @@ export function chunkText(text: string, opts?: ChunkOptions): TextChunk[] {
   const stripped = stripTakesFence(text);
   if (!stripped || stripped.trim().length === 0) return [];
 
-  const wordCount = countWords(stripped);
-  if (wordCount <= chunkSize) {
+  const unitCount = countUnits(stripped);
+  if (unitCount <= chunkSize) {
     return [{ text: stripped.trim(), index: 0 }];
   }
 
@@ -83,7 +87,7 @@ function recursiveSplit(text: string, level: number, target: number): string[] {
   // Check if any piece is still too large, recurse deeper
   const result: string[] = [];
   for (const piece of pieces) {
-    if (countWords(piece) > target) {
+    if (countUnits(piece) > target) {
       result.push(...recursiveSplit(piece, level + 1, target));
     } else {
       result.push(piece);
@@ -140,6 +144,9 @@ function splitAtDelimiters(text: string, delimiters: string[]): string[] {
 function splitOnWhitespace(text: string, target: number): string[] {
   const words = text.match(/\S+\s*/g) || [];
   if (words.length === 0) return [];
+  if (words.length <= 1) {
+    return splitByEstimatedUnits(text, target);
+  }
 
   const pieces: string[] = [];
   for (let i = 0; i < words.length; i += target) {
@@ -163,7 +170,7 @@ function greedyMerge(pieces: string[], target: number): string[] {
 
   for (let i = 1; i < pieces.length; i++) {
     const combined = current + pieces[i];
-    if (countWords(combined) <= Math.ceil(target * 1.5)) {
+    if (countUnits(combined) <= Math.ceil(target * 1.5)) {
       current = combined;
     } else {
       result.push(current);
@@ -201,15 +208,31 @@ function applyOverlap(chunks: string[], overlapWords: number): string[] {
  */
 function extractTrailingContext(text: string, targetWords: number): string {
   const words = text.match(/\S+\s*/g) || [];
-  if (words.length <= targetWords) return '';
+  if (words.length > targetWords) {
+    const trailing = words.slice(-targetWords).join('');
 
-  const trailing = words.slice(-targetWords).join('');
+    // Try to find a sentence boundary to start from
+    const sentenceStart = trailing.search(/[.!?。！？]\s*/);
+    if (sentenceStart !== -1 && sentenceStart < trailing.length / 2) {
+      // Start after the sentence boundary
+      const afterSentence = trailing.slice(sentenceStart).replace(/^[.!?。！？]\s*/, '');
+      if (afterSentence.trim().length > 0) {
+        return afterSentence;
+      }
+    }
+
+    return trailing;
+  }
+
+  if (countUnits(text) <= targetWords) return '';
+
+  const trailing = extractTrailingEstimatedUnits(text, targetWords);
 
   // Try to find a sentence boundary to start from
-  const sentenceStart = trailing.search(/[.!?]\s+/);
+  const sentenceStart = trailing.search(/[.!?。！？]\s*/);
   if (sentenceStart !== -1 && sentenceStart < trailing.length / 2) {
     // Start after the sentence boundary
-    const afterSentence = trailing.slice(sentenceStart).replace(/^[.!?]\s+/, '');
+    const afterSentence = trailing.slice(sentenceStart).replace(/^[.!?。！？]\s*/, '');
     if (afterSentence.trim().length > 0) {
       return afterSentence;
     }
@@ -220,4 +243,74 @@ function extractTrailingContext(text: string, targetWords: number): string {
 
 function countWords(text: string): number {
   return (text.match(/\S+/g) || []).length;
+}
+
+function countUnits(text: string): number {
+  const words = countWords(text);
+  const estimatedUnits = estimateCharUnits(text);
+  return Math.max(words, estimatedUnits);
+}
+
+function estimateCharUnits(text: string): number {
+  let cjkChars = 0;
+  let otherChars = 0;
+
+  for (const char of text) {
+    if (/\s/u.test(char)) continue;
+    if (CJK_CHAR_RE.test(char)) {
+      cjkChars += 1;
+    } else {
+      otherChars += 1;
+    }
+  }
+
+  if (cjkChars === 0 && otherChars === 0) return 0;
+
+  return Math.ceil(
+    (cjkChars / CJK_CHARS_PER_UNIT) +
+    (otherChars / NON_CJK_CHARS_PER_UNIT),
+  );
+}
+
+function splitByEstimatedUnits(text: string, target: number): string[] {
+  const chars = Array.from(text);
+  if (chars.length === 0) return [];
+
+  const pieces: string[] = [];
+  let current = '';
+  let currentUnits = 0;
+
+  for (const char of chars) {
+    const nextUnits = currentUnits + estimateCharUnits(char);
+    if (current.length > 0 && nextUnits > target) {
+      pieces.push(current);
+      current = char;
+      currentUnits = estimateCharUnits(char);
+      continue;
+    }
+    current += char;
+    currentUnits = nextUnits;
+  }
+
+  if (current.trim().length > 0) {
+    pieces.push(current);
+  }
+
+  return pieces;
+}
+
+function extractTrailingEstimatedUnits(text: string, targetUnits: number): string {
+  const chars = Array.from(text);
+  let currentUnits = 0;
+  let start = chars.length;
+
+  for (let i = chars.length - 1; i >= 0; i--) {
+    currentUnits += estimateCharUnits(chars[i]);
+    start = i;
+    if (currentUnits >= targetUnits) {
+      break;
+    }
+  }
+
+  return chars.slice(start).join('');
 }

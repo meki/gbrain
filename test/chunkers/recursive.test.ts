@@ -75,6 +75,18 @@ describe('Recursive Text Chunker', () => {
     expect(chunks[0].text).toContain('Bonjour');
   });
 
+  test('splits long Japanese text without whitespace', () => {
+    const sentence = 'これは日本語の長い文章です。埋め込みのトークン上限に引っかからないように適切に分割される必要があります。';
+    const text = sentence.repeat(80);
+    const chunks = chunkText(text, { chunkSize: 80, chunkOverlap: 10 });
+
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks[0].text).toContain('これは日本語の長い文章です。');
+    for (const chunk of chunks) {
+      expect(chunk.text.length).toBeLessThan(text.length);
+    }
+  });
+
   test('splits at single newline (line-level) when paragraphs are absent', () => {
     // Lines without double newlines should still split at single newlines
     const lines = Array(100).fill('This is a single line of text.').join('\n');
